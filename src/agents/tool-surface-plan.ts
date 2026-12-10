@@ -108,6 +108,8 @@ export function prepareAgentToolSurfacePresentation(
   };
 }
 
+const DIRECT_INSTALLED_SKILL_TOOL_NAMES = ["skills_read", "skills_search"];
+
 type CodeModeCatalogParams = Parameters<typeof applyCodeModeCatalog>[0];
 type ApplyAgentToolSurfaceCatalogParams = Omit<CodeModeCatalogParams, "directToolNames"> & {
   /** Required key (may be undefined for a config-less run): the tool-search
@@ -128,7 +130,13 @@ export function applyAgentToolSurfaceCatalog({
 }: ApplyAgentToolSurfaceCatalogParams) {
   // When the message tool is the only reply path it must stay directly visible
   // in every search mode; a hidden delivery tool can leave the run mute.
-  const directToolNames = forceDirectMessageTool ? ["message"] : [];
+  // The Skills prompt tells search-compacted runs to call `skills_read` and
+  // `skills_search` by name, so they stay direct too (and stay in the catalog
+  // for tool_call). Code Mode reaches them as `skills.*` inside exec instead.
+  const directToolNames = [
+    ...(forceDirectMessageTool ? ["message"] : []),
+    ...(codeModeControlsEnabled ? [] : DIRECT_INSTALLED_SKILL_TOOL_NAMES),
+  ];
   const applyCatalog = codeModeControlsEnabled
     ? applyCodeModeCatalog
     : toolSearchConfig.mode === "directory"

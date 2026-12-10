@@ -1,5 +1,5 @@
 import { expectDefined } from "@openclaw/normalization-core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { runWithAgentRingZeroTools } from "./agent-tools.ring-zero-context.js";
 import { createCodeModeTools } from "./code-mode.js";
@@ -21,6 +21,7 @@ import {
 // Params type stays module-local in production; derive it so the test cannot
 // keep a public export alive that no production caller needs.
 type AgentToolSurfacePlanParams = Parameters<typeof resolveAgentToolSurfacePlan>[0];
+type AgentToolSurfaceTools = Parameters<typeof applyAgentToolSurfaceCatalog>[0]["tools"];
 
 const controlsEnabledConfig: OpenClawConfig = {
   tools: { codeMode: true, toolSearch: true },
@@ -454,5 +455,121 @@ describe("applyAgentToolSurfaceCatalog", () => {
 
     expect(result.tools.map((tool) => tool.name)).toEqual([TOOL_SEARCH_RAW_TOOL_NAME]);
     expect(result.catalogToolCount).toBe(1);
+  });
+
+  describe("installed-skill tools", () => {
+    const skillTools = () => [createStubTool("skills_read"), createStubTool("skills_search")];
+
+    // Mirrors the harness bridge: controls are only added when the plan enables them.
+    function applyWith(config: OpenClawConfig, tools: AgentToolSurfaceTools) {
+      const plan = resolveAgentToolSurfacePlan({ ...basePlanParams, config });
+      const catalogRef = createToolSearchCatalogRef();
+      const executeTool = vi.fn<ToolSearchCatalogToolExecutor>(async () => ({
+        content: [],
+        details: {},
+      }));
+      const controls = plan.codeModeControlsEnabled
+        ? createCodeModeTools({ config, catalogRef, executeTool })
+        : plan.toolSearchControlsEnabled
+          ? createToolSearchTools({ config, catalogRef, executeTool })
+          : [];
+      const result = applyAgentToolSurfaceCatalog({
+        tools: [...controls, ...tools],
+        config,
+        ...plan,
+        forceDirectMessageTool: false,
+        catalogRef,
+      });
+      return { result, catalogRef, executeTool };
+    }
+
+    it("keeps skills_read and skills_search direct, still callable through tool_call", async () => {
+      const config: OpenClawConfig = {
+        tools: { codeMode: false, toolSearch: { enabled: true, mode: "tools" } },
+      };
+      const { result, catalogRef, executeTool } = applyWith(config, [
+        ...skillTools(),
+        createStubTool("hidden_target"),
+      ]);
+      try {
+        expect(result.tools.map((tool) => tool.name)).toEqual([
+          "tool_search",
+          "tool_describe",
+          "tool_call",
+          "skills_read",
+          "skills_search",
+        ]);
+        expect(catalogRef.current?.entries.map((entry) => entry.name).toSorted()).toEqual([
+          "hidden_target",
+          "skills_read",
+          "skills_search",
+        ]);
+        const call = expectDefined(
+          result.tools.find((tool) => tool.name === "tool_call"),
+          "tool_call control",
+        );
+        await call.execute("call-skills-read", { id: "skills_read", args: {} });
+        expect(executeTool).toHaveBeenCalledWith(
+          expect.objectContaining({ toolName: "skills_read" }),
+        );
+      } finally {
+        clearToolSearchCatalog({ catalogRef });
+      }
+    });
+
+    it("keeps skill tools direct in directory mode", () => {
+      const config: OpenClawConfig = {
+        tools: { codeMode: false, toolSearch: { enabled: true, mode: "directory" } },
+      };
+      const { result, catalogRef } = applyWith(config, [
+        ...skillTools(),
+        createStubTool("hidden_target"),
+      ]);
+      try {
+        const names = result.tools.map((tool) => tool.name);
+        expect(names).toEqual(expect.arrayContaining(["skills_read", "skills_search"]));
+        expect(names).not.toContain("hidden_target");
+      } finally {
+        clearToolSearchCatalog({ catalogRef });
+      }
+    });
+
+    it("leaves the tool list unchanged when Tool Search is off", () => {
+      const config: OpenClawConfig = { tools: { codeMode: false, toolSearch: false } };
+      const { result } = applyWith(config, [...skillTools(), createStubTool("other_tool")]);
+
+      expect(result.compacted).toBe(false);
+      expect(result.tools.map((tool) => tool.name)).toEqual([
+        "skills_read",
+        "skills_search",
+        "other_tool",
+      ]);
+    });
+
+    it("adds nothing when the run has no skill tools", () => {
+      const config: OpenClawConfig = {
+        tools: { codeMode: false, toolSearch: { enabled: true, mode: "tools" } },
+      };
+      const { result, catalogRef } = applyWith(config, [createStubTool("hidden_target")]);
+      try {
+        expect(result.tools.map((tool) => tool.name)).toEqual([
+          "tool_search",
+          "tool_describe",
+          "tool_call",
+        ]);
+      } finally {
+        clearToolSearchCatalog({ catalogRef });
+      }
+    });
+
+    it("keeps skill tools behind exec in Code Mode", () => {
+      const config: OpenClawConfig = { tools: { codeMode: true, toolSearch: true } };
+      const { result, catalogRef } = applyWith(config, skillTools());
+      try {
+        expect(result.tools.map((tool) => tool.name)).toEqual(["exec", "wait"]);
+      } finally {
+        clearToolSearchCatalog({ catalogRef });
+      }
+    });
   });
 });
