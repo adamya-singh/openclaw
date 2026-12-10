@@ -139,6 +139,50 @@ it("keeps the remaining worker's original idle deadline while the first worker s
   }
 });
 
+it("shrinks owner-retired pools to one worker and joins surplus exits in rotation", async () => {
+  vi.useFakeTimers();
+  // Session reader lanes own full retirement; only surplus workers exit on their own.
+  const pool = createPool({ maxWorkers: 2, idleTimeoutMs: 0, burstIdleTimeoutMs: 5_000 });
+  let native: ReturnType<typeof holdExit> | undefined;
+  try {
+    const first = pool.run("first", {});
+    const burst = pool.run("burst", {});
+    const primary = workerFor("first");
+    const surplus = workerFor("burst");
+    native = holdExit(surplus);
+    reply(primary, "first");
+    reply(surplus, "burst");
+    await Promise.all([first, burst]);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await native.entered;
+    expect(primary.terminate).not.toHaveBeenCalled();
+    let rotated = false;
+    const rotation = pool.rotate().then(() => {
+      rotated = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rotated).toBe(false);
+    native.release();
+    await rotation;
+    expect(surplus.terminate).toHaveBeenCalledOnce();
+    expect(primary.terminate).toHaveBeenCalledOnce();
+    expect(pool.getSnapshot().workers).toBe(0);
+
+    const restarted = pool.run("restarted", {});
+    const fresh = workerFor("restarted");
+    expect(fresh).not.toBe(primary);
+    reply(fresh, "restarted");
+    await expect(restarted).resolves.toBe("restarted");
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(fresh.terminate).not.toHaveBeenCalled();
+  } finally {
+    native?.release();
+    await pool.close();
+    vi.useRealTimers();
+  }
+});
+
 it("guards process-wide reader cleanup before dispatching to registered pools", async () => {
   createPool();
   await runQueuedStoreWrite({

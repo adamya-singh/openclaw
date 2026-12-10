@@ -18,6 +18,10 @@ export const SESSION_TRANSCRIPT_WORKER_LIMITS = {
   maxOldGenerationSizeMb: 512,
   maxYoungGenerationSizeMb: 32,
 };
+// Each transcript worker is its own isolate (~50-90 MiB). Lanes retire every
+// worker this long after their last task, and multi-worker lanes retire surplus
+// workers this long after each one idles. SQLite handle TTLs stay separate.
+export const SESSION_TRANSCRIPT_WORKER_IDLE_MS = 2 * 60_000;
 
 export function createSessionTranscriptReadPool<Input extends SessionTranscriptWorkerInput>(
   maxWorkers: number,
@@ -47,7 +51,10 @@ export function createSessionTranscriptHistoryPool(
     workerUrl,
     workerOptions: { resourceLimits: SESSION_TRANSCRIPT_WORKER_LIMITS },
     maxWorkers,
+    // The lane owns full retirement because it must release database custody.
     idleTimeoutMs: 0,
+    // Surplus slots exit alone; lane rotation and resource closes join that exit.
+    burstIdleTimeoutMs: SESSION_TRANSCRIPT_WORKER_IDLE_MS,
     prepareWorker: () => {
       ensureSqliteLibrarySelected();
       // The worker inherits this same fact at creation; later admission cannot upgrade it.

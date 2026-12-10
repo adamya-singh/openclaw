@@ -12,7 +12,6 @@ import {
   type UsageCostWorkerInput,
   type UsageCostWorkerReply,
 } from "../../infra/session-cost-usage-worker.types.js";
-import { SQLITE_IDLE_HANDLE_TTL_MS } from "../../infra/sqlite-handle-lifecycle.js";
 import { SESSION_TRANSCRIPT_FOREGROUND_WORKERS } from "../../infra/worker-pool-sizing.js";
 import { WorkerTaskError, WorkerTaskPool } from "../../infra/worker-task-pool.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
@@ -44,6 +43,7 @@ import type {
 } from "./session-store-target-inventory.js";
 import {
   createSessionTranscriptHistoryPool,
+  SESSION_TRANSCRIPT_WORKER_IDLE_MS,
   SESSION_TRANSCRIPT_WORKER_LIMITS,
 } from "./session-transcript-read-pools.js";
 import type {
@@ -265,7 +265,7 @@ export function armDatabaseWorkerIdleRetirement(lane: SessionDatabaseWorkerLane)
       void rotateDatabaseWorkers(lane).catch((error: unknown) => {
         process.emitWarning(`${lane.name} worker retirement failed: ${String(error)}`);
       });
-    }, SQLITE_IDLE_HANDLE_TTL_MS),
+    }, SESSION_TRANSCRIPT_WORKER_IDLE_MS),
   );
   lane.idleTimer.unref();
 }

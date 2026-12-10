@@ -6,16 +6,19 @@ import { channel } from "node:diagnostics_channel";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { expect, it, vi } from "vitest";
 import { awaitGateBeforeSettlement } from "../../../test/helpers/promise.js";
-import { SQLITE_IDLE_HANDLE_TTL_MS } from "../../infra/sqlite-handle-lifecycle.js";
 import { SESSION_TRANSCRIPT_FOREGROUND_WORKERS } from "../../infra/worker-pool-sizing.js";
 import { WorkerTaskPool } from "../../infra/worker-task-pool.js";
 import { createDeferredCore } from "../../shared/deferred.js";
 import { runOpenClawAgentWriteAdmission } from "../../state/openclaw-agent-write-admission.js";
+import { SESSION_TRANSCRIPT_WORKER_IDLE_MS } from "./session-transcript-read-pools.js";
 import {
+  costReadLane,
+  costRefreshLane,
   historyLane,
   maintenanceLane,
   projectionLane,
   rotateDatabaseWorkers,
+  transcriptSearchLane,
   withSessionHistoryWorkerReadCandidates,
 } from "./session-transcript-worker-resources.js";
 import {
@@ -23,9 +26,13 @@ import {
   prewarmSessionHistoryWorker,
   retainSessionHistoryWorkerDatabase,
   runSessionBranchSummaryWorkerRequest,
+  withSessionCostUsageWorkerDatabases,
   withSessionHistoryWorkerDatabase,
 } from "./session-transcript-worker-runtime.js";
 import type { SessionHistoryWorkerDatabase } from "./session-transcript-worker.types.js";
+
+// Idle transcript isolates cost ~50-90 MiB each; pin the shipped retirement delay.
+const TWO_MINUTES = 2 * 60_000;
 
 it.each([false, true])(
   "orders cold read admission without holding consumer writes (prepared=%s)",
@@ -207,7 +214,7 @@ it("hands admitted read deadlines to the worker pool", async () => {
   }
 });
 
-it("retains branch reads across ten-minute gaps in the maintenance owner", async () => {
+it("retains branch reads across gaps inside the maintenance owner's idle window", async () => {
   const { database, scope } = input();
   const request = {
     database,
@@ -231,14 +238,14 @@ it("retains branch reads across ten-minute gaps in the maintenance owner", async
   try {
     await expect(runSessionBranchSummaryWorkerRequest(request, signal)).resolves.toEqual(result);
     expect(maintenanceLane.nativeSequence).toBe(before + 1);
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS - 1);
     expect(observed.rotate).not.toHaveBeenCalled();
 
     await expect(runSessionBranchSummaryWorkerRequest(request, signal)).resolves.toEqual(result);
     expect(maintenanceLane.nativeSequence).toBe(before + 2);
     expect([historyLane.nativeSequence, projectionLane.nativeSequence]).toEqual(sequences);
     expect(independentRead).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(SQLITE_IDLE_HANDLE_TTL_MS - 1);
+    await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS - 1);
     expect(observed.rotate).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(observed.rotate).toHaveBeenCalledOnce();
@@ -247,6 +254,136 @@ it("retains branch reads across ten-minute gaps in the maintenance owner", async
     independentRead.mockRestore();
   }
 });
+
+it.each([historyLane, transcriptSearchLane, projectionLane, maintenanceLane])(
+  "retires idle $name workers after the transcript idle window and restarts on demand",
+  async (lane) => {
+    const request = input();
+    observed.run.mockResolvedValue({ ok: true, value: false });
+    const read = () =>
+      withSessionHistoryWorkerDatabase(
+        request.database,
+        (owner) => owner.readEntryPresence(request.scope),
+        lane,
+      );
+    await expect(read()).resolves.toBe(false);
+    const first = lane.nativeSequence;
+    await vi.advanceTimersByTimeAsync(TWO_MINUTES - 1);
+    // Work before the deadline cancels retirement and restarts the idle window.
+    await expect(read()).resolves.toBe(false);
+    await vi.advanceTimersByTimeAsync(TWO_MINUTES - 1);
+    expect(observed.rotate).not.toHaveBeenCalled();
+    expect(isSessionHistoryWorkerCold(lane)).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(observed.rotate).toHaveBeenCalledOnce();
+    expect(lane.retiredSequence).toBe(first + 1);
+    expect(isSessionHistoryWorkerCold(lane)).toBe(true);
+
+    await expect(read()).resolves.toBe(false);
+    expect(lane.nativeSequence).toBe(first + 2);
+    expect(isSessionHistoryWorkerCold(lane)).toBe(false);
+    await vi.advanceTimersByTimeAsync(TWO_MINUTES);
+    expect(observed.rotate).toHaveBeenCalledTimes(2);
+    expect(isSessionHistoryWorkerCold(lane)).toBe(true);
+  },
+);
+
+it("keeps custody for reads admitted while idle retirement drains the lane", async () => {
+  const request = input();
+  const retirement = createDeferredCore();
+  observed.run.mockResolvedValue({ ok: true, value: false });
+  const read = () =>
+    withSessionHistoryWorkerDatabase(request.database, (owner) =>
+      owner.readEntryPresence(request.scope),
+    );
+  await expect(read()).resolves.toBe(false);
+  const retiredThrough = historyLane.nativeSequence;
+  observed.rotate.mockReturnValueOnce(retirement.promise);
+  try {
+    await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS);
+    expect(observed.rotate).toHaveBeenCalledOnce();
+    expect(historyLane.rotation).toBeDefined();
+
+    await expect(read()).resolves.toBe(false);
+    retirement.resolve();
+    await historyLane.rotation;
+    // Retirement releases only the drained generation; the later read keeps its custody.
+    expect(historyLane.retiredSequence).toBe(retiredThrough);
+    expect(historyLane.nativeSequence).toBe(retiredThrough + 1);
+    expect(isSessionHistoryWorkerCold()).toBe(false);
+    await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS);
+    expect(observed.rotate).toHaveBeenCalledTimes(2);
+    expect(isSessionHistoryWorkerCold()).toBe(true);
+  } finally {
+    retirement.resolve();
+  }
+});
+
+it.each([
+  { lane: costReadLane, operation: { kind: "inventory" as const } },
+  {
+    lane: costRefreshLane,
+    operation: { kind: "refresh" as const, pricingFingerprint: "synthetic" },
+  },
+])(
+  "retires idle $lane.name workers after the transcript idle window",
+  async ({ lane, operation }) => {
+    const { database } = input();
+    const value =
+      operation.kind === "refresh"
+        ? { kind: "refresh" as const, changed: false }
+        : {
+            kind: "inventory" as const,
+            files: [],
+          };
+    const run = vi.spyOn(lane.pool, "run").mockImplementation(async (prepare) => {
+      assert(typeof prepare === "function");
+      await prepare();
+      return { ok: true, value, closedDatabases: [] };
+    });
+    const rotate = vi.spyOn(lane.pool, "rotate").mockResolvedValue(undefined);
+    const usage = () =>
+      withSessionCostUsageWorkerDatabases([database], (scope) =>
+        scope.run(
+          {
+            kind: "usage-cost",
+            location: {
+              agentId: database.agentId,
+              databasePath: database.path,
+              storePath: database.path,
+              env: {},
+            },
+            databases: [database],
+            operation,
+          },
+          {},
+        ),
+      );
+    try {
+      await expect(usage()).resolves.toEqual(value);
+      const first = lane.nativeSequence;
+      await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS - 1);
+      await expect(usage()).resolves.toEqual(value);
+      await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS - 1);
+      expect(rotate).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rotate).toHaveBeenCalledOnce();
+      expect(lane.retiredSequence).toBe(first + 1);
+
+      await expect(usage()).resolves.toEqual(value);
+      expect(run).toHaveBeenCalledTimes(3);
+      expect(lane.nativeSequence).toBe(first + 2);
+      await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS);
+      expect(rotate).toHaveBeenCalledTimes(2);
+      expect(lane.retiredSequence).toBe(first + 2);
+    } finally {
+      run.mockRestore();
+      rotate.mockRestore();
+    }
+  },
+);
 
 it.each([historyLane, maintenanceLane])(
   "dedupes $name prewarm custody without extending idle retirement",
@@ -267,7 +404,7 @@ it.each([historyLane, maintenanceLane])(
     expect(lane.pending).toBe(0);
     expect(observed.unregister).not.toHaveBeenCalled();
 
-    await vi.advanceTimersByTimeAsync(SQLITE_IDLE_HANDLE_TTL_MS - 1);
+    await vi.advanceTimersByTimeAsync(SESSION_TRANSCRIPT_WORKER_IDLE_MS - 1);
     await prewarmSessionHistoryWorker(request.database, lane);
     expect(observed.run).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
