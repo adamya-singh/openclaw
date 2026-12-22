@@ -207,6 +207,23 @@ describe("pw-tools-core aria snapshot storage", () => {
     expect(ariaSnapshotMock).toHaveBeenCalledWith({ mode: "ai", timeout: 5000 });
   });
 
+  it("hides a filled password field's value in the default AI snapshot", async () => {
+    const page = {
+      ...makeAriaSnapshotPage(
+        vi.fn().mockResolvedValue('- textbox "Password" [ref=e8]: practice-not-a-secret'),
+      ),
+      frames: () => [
+        { isDetached: () => false, evaluate: vi.fn(async () => ["practice-not-a-secret"]) },
+      ],
+    };
+    getPageForTargetId.mockResolvedValue(page);
+
+    const result = await mod.snapshotRoleViaPlaywright({ ...target, refsMode: "aria" });
+
+    expect(result.snapshot).not.toContain("practice-not-a-secret");
+    expect(result.snapshot).toContain(`[ref=e8]: ${"•".repeat(21)}`);
+  });
+
   it("rejects page-wide refs when a subframe navigates during capture", async () => {
     const mainFrame = { id: "main-frame" };
     const subframe = { id: "subframe" };

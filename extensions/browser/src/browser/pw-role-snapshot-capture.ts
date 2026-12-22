@@ -23,6 +23,11 @@ import {
   resolveSnapshotTimeoutMs,
   withSnapshotFrameGuard,
 } from "./pw-snapshot-page.js";
+import {
+  collectPasswordFieldValues,
+  maskPasswordFieldValues,
+  snapshotHasValuedTextbox,
+} from "./pw-snapshot-password-mask.js";
 import { appendSnapshotUrls } from "./snapshot-urls.js";
 
 async function finalizeRoleSnapshotViaPlaywright(params: {
@@ -96,10 +101,21 @@ export async function snapshotRoleViaPlaywright(opts: {
       signal: opts.signal,
       deadlineMs: captureDeadline,
       run: async (assertCurrent) => {
-        const snapshot = await page.ariaSnapshot({
+        const rawSnapshot = await page.ariaSnapshot({
           mode: "ai",
           timeout: ariaSnapshotTimeout,
         });
+        // Mask before anything derives refs or text from the snapshot.
+        const snapshot = snapshotHasValuedTextbox(rawSnapshot)
+          ? maskPasswordFieldValues(
+              rawSnapshot,
+              await withTimeout(
+                collectPasswordFieldValues(page),
+                ariaSnapshotTimeout,
+                "Password field check",
+              ),
+            )
+          : rawSnapshot;
         const built = buildRoleSnapshotFromAiSnapshot(snapshot, opts.options);
         if (opts.options === undefined) {
           built.snapshot = snapshot;
