@@ -32,6 +32,7 @@ import {
 import { getChromeMcpSessionOwner } from "./chrome-mcp-session.js";
 import type { ChromeMcpSnapshotNode } from "./chrome-mcp.snapshot.js";
 import { BrowserProfileUnavailableError, BrowserTabNotFoundError } from "./errors.js";
+import { assertProfileOperationNotAbandoned } from "./profile-operation-lease.js";
 
 export function getChromeMcpRoutingState(session: ChromeMcpSession): ChromeMcpRoutingState {
   // Routing state lives exactly as long as one stdio subprocess. The compact
@@ -304,6 +305,7 @@ export async function withChromeMcpLease<T>(
 ): Promise<T> {
   const normalizedProfileOptions = normalizeChromeMcpOptions(profileOptions);
   options.signal?.throwIfAborted();
+  assertProfileOperationNotAbandoned();
   const lease = await getChromeMcpSessionOwner(profileName, normalizedProfileOptions).lease(
     options,
   );

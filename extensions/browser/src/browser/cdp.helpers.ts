@@ -14,6 +14,7 @@ import { CDP_HTTP_REQUEST_TIMEOUT_MS } from "./cdp-timeouts.js";
 import { withCdpSocket } from "./cdp-websocket.js";
 import type { BrowserTabOwnership } from "./client.types.js";
 import { BrowserCdpEndpointBlockedError } from "./errors.js";
+import { assertProfileOperationNotAbandoned } from "./profile-operation-lease.js";
 import { resolveBrowserRateLimitMessage } from "./rate-limit-message.js";
 import {
   allowsDiscoveredCdpAuthorityChange,
@@ -479,6 +480,7 @@ export async function fetchCdpChecked(
   init?: RequestInit,
   ssrfPolicy?: SsrFPolicy,
 ): Promise<CdpFetchResult> {
+  assertProfileOperationNotAbandoned();
   const ctrl = new AbortController();
   const t = setTimeout(ctrl.abort.bind(ctrl), normalizeBrowserTimerDelayMs(timeoutMs));
   const signal = init?.signal ? AbortSignal.any([ctrl.signal, init.signal]) : ctrl.signal;

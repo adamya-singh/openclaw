@@ -4,9 +4,13 @@
  * Starts and destructive transitions share one settled serial tail. Ordinary
  * tab/action work uses generation leases, so it remains concurrent while a
  * transition can still abort and drain all previously admitted work.
+ *
+ * The drain is bounded. Work that ignores its abort signal is abandoned: its
+ * caller fails, it can no longer commit or reach the browser, and it only keeps
+ * profile data from being released until it really finishes.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
-import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import { createSubsystemLogger } from "openclaw/plugin-sdk/logging-core";
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 import { getChromeMcpModule } from "./chrome-mcp.runtime.js";
 import type { RunningChrome } from "./chrome.js";
 import { stopOpenClawChrome, stopOwnedOpenClawChrome } from "./chrome.js";
@@ -14,9 +18,25 @@ import type { ResolvedBrowserConfig, ResolvedBrowserProfile } from "./config.js"
 import { BrowserProfileUnavailableError } from "./errors.js";
 import type { ExtensionRelayResource } from "./extension-relay/relay-access.js";
 import { getBrowserProfileCapabilities } from "./profile-capabilities.js";
+import {
+  createProfileOperationLease,
+  type ProfileLeaseContext,
+  type ProfileOperationLease,
+  profileLeaseStorage,
+} from "./profile-operation-lease.js";
 import { getLoadedPwAiModule } from "./pw-ai-module.js";
 import type { PlaywrightConnectionRetirement } from "./pw-session.js";
 import type { BrowserServerState, ProfileRuntimeState } from "./server-context.types.js";
+
+const log = createSubsystemLogger("browser").child("lifecycle");
+
+// Aborted work normally settles at once, or within the 2 s bounds of its own
+// adapter calls. Managed Chrome cleanup can then take about 10 s, and clients
+// give a stop request 15-20 s, so the drain has to stay well below the rest.
+const PROFILE_OPERATION_DRAIN_TIMEOUT_MS = 3_000;
+// An aborted start may still be terminating the Chrome process it spawned
+// (SIGTERM, then SIGKILL, 5 s each). Give up only once that has to be over.
+const PROFILE_START_DRAIN_TIMEOUT_MS = 12_000;
 
 type ProfileLifecycleTerminal = "deleted" | "config-removed";
 
@@ -27,7 +47,10 @@ type ProfileLifecycleActor = {
   /** Settled-only tail: failed starts/transitions never poison later work. */
   tail: Promise<void>;
   starts: Map<string, Promise<void>>;
-  leases: Set<Promise<void>>;
+  /** Admitted work a transition still has to drain. */
+  leases: Set<ProfileOperationLease>;
+  /** Work a transition gave up on that has not finished yet. */
+  abandonedLeases: Set<ProfileOperationLease>;
   handles: Set<RunningChrome>;
   cleanupChromeMcp: Set<string>;
   cleanupPlaywright: Map<string, PlaywrightConnectionRetirement>;
@@ -57,12 +80,6 @@ type ProfileTransitionResult = {
   stopped: boolean;
 };
 
-type ProfileLeaseContext = {
-  generation: number;
-  signal: AbortSignal;
-};
-
-const profileLeaseStorage = new AsyncLocalStorage<Map<ProfileRuntimeState, ProfileLeaseContext>>();
 const profileLifecycles = new WeakMap<ProfileRuntimeState, ProfileLifecycleActor>();
 const stoppingBrowserRuntimes = new WeakSet<BrowserServerState>();
 
@@ -74,6 +91,7 @@ function createProfileLifecycleActor(): ProfileLifecycleActor {
     tail: Promise.resolve(),
     starts: new Map(),
     leases: new Set(),
+    abandonedLeases: new Set(),
     handles: new Set(),
     cleanupChromeMcp: new Set(),
     cleanupPlaywright: new Map(),
@@ -188,13 +206,77 @@ export function waitForProfileOperation<T>(promise: Promise<T>, signal?: AbortSi
   return waiting.finally(() => signal.removeEventListener("abort", onAbort));
 }
 
-function createLease(actor: ProfileLifecycleActor): () => void {
-  const { promise: settled, resolve: release } = createDeferred<void>();
-  actor.leases.add(settled);
-  return () => {
-    actor.leases.delete(settled);
-    release();
-  };
+/**
+ * Run admitted work under a lease. The caller stops waiting when a transition
+ * abandons the lease; the work itself keeps it until it finishes.
+ */
+async function runWithLease<T>(
+  runtime: ProfileRuntimeState,
+  context: ProfileLeaseContext & { drainTimeoutMs: number },
+  work: (
+    lease: ProfileOperationLease,
+    runInLease: <R>(run: () => Promise<R>) => Promise<R>,
+  ) => Promise<T>,
+): Promise<T> {
+  const actor = getProfileLifecycle(runtime);
+  const lease = createProfileOperationLease(context);
+  const contexts = new Map(profileLeaseStorage.getStore());
+  contexts.set(runtime, { generation: context.generation, signal: context.signal, lease });
+  actor.leases.add(lease);
+  const running = (async () => {
+    try {
+      return await work(lease, (run) => profileLeaseStorage.run(contexts, run));
+    } finally {
+      actor.leases.delete(lease);
+      actor.abandonedLeases.delete(lease);
+      lease.settle();
+    }
+  })();
+  return await Promise.race([running, lease.superseded]);
+}
+
+/** Wait for aborted work, but never longer than each lease allows. */
+async function drainProfileLeases(
+  runtime: ProfileRuntimeState,
+  abortReason: Error,
+  transitionReason: string,
+): Promise<void> {
+  const actor = getProfileLifecycle(runtime);
+  let abandonedCount = 0;
+  await Promise.all(
+    [...actor.leases].map((lease) =>
+      raceWithTimeout(lease.drained, lease.drainTimeoutMs, () => {
+        actor.leases.delete(lease);
+        actor.abandonedLeases.add(lease);
+        lease.abandon(abortReason);
+        abandonedCount += 1;
+      }),
+    ),
+  );
+  if (abandonedCount > 0) {
+    log.warn(
+      `Browser profile "${runtime.profile.name}": ${abandonedCount} operation(s) did not stop in time (${transitionReason}). Continuing without them; their results are discarded.`,
+    );
+  }
+}
+
+/** Profile data must outlive every operation that could still be using it. */
+async function assertProfileDataReleasable(runtime: ProfileRuntimeState): Promise<void> {
+  const { abandonedLeases } = getProfileLifecycle(runtime);
+  if (abandonedLeases.size === 0) {
+    return;
+  }
+  // Closing the adapters and Chrome usually unblocks work that ignored its abort.
+  await raceWithTimeout(
+    Promise.all([...abandonedLeases].map((lease) => lease.settled)),
+    PROFILE_OPERATION_DRAIN_TIMEOUT_MS,
+    () => undefined,
+  );
+  if (abandonedLeases.size > 0) {
+    throw new BrowserProfileUnavailableError(
+      `Cannot release browser profile "${runtime.profile.name}" data: ${abandonedLeases.size} earlier operation(s) have not finished. The browser is stopped and its data was kept. Retry in a moment; if this persists, restart the Gateway.`,
+    );
+  }
 }
 
 /** Return the current runtime object; terminal tombstones stay until exact cleanup removes them. */
@@ -304,21 +386,22 @@ export async function withProfileOperationLease<T>(params: {
       ? lifecycleSignal
       : combineSignals(lifecycleSignal, params.signal);
   signal.throwIfAborted();
-  const release = createLease(actor);
-  try {
-    const leases = new Map(inherited);
-    leases.set(params.runtime, { generation, signal });
-    const result = await profileLeaseStorage.run(leases, async () => await params.run(signal));
-    signal.throwIfAborted();
-    assertProfileCurrent({ ...params, generation });
-    // This assertion is the operation's linearization point. Once admitted,
-    // an async persistent commit keeps its lease until complete; a later
-    // reset/delete/stop drains behind it instead of partially cancelling it.
-    await params.commit?.(result);
-    return result;
-  } finally {
-    release();
-  }
+  return await runWithLease(
+    params.runtime,
+    { generation, signal, drainTimeoutMs: PROFILE_OPERATION_DRAIN_TIMEOUT_MS },
+    async (lease, runInLease) => {
+      const result = await runInLease(async () => await params.run(signal));
+      signal.throwIfAborted();
+      assertProfileCurrent({ ...params, generation });
+      // This assertion is the operation's linearization point. Once admitted,
+      // an async persistent commit is never cancelled: a later reset/delete/stop
+      // drains behind it. If it outlasts that drain it still completes and
+      // reports its result, and reset/delete keep the profile data until then.
+      lease.admitCommit();
+      await params.commit?.(result);
+      return result;
+    },
+  );
 }
 
 /** Queue one lifecycle-owned start, coalescing callers with the same start key. */
@@ -343,11 +426,15 @@ export function enqueueProfileStart(params: {
   const promise = actor.tail.then(async () => {
     assertProfileCurrent({ ...params, generation });
     signal.throwIfAborted();
-    const owned = new Map(profileLeaseStorage.getStore());
-    owned.set(params.runtime, { generation, signal });
-    await profileLeaseStorage.run(owned, async () => await params.run(signal, generation));
-    assertProfileCurrent({ ...params, generation });
-    signal.throwIfAborted();
+    await runWithLease(
+      params.runtime,
+      { generation, signal, drainTimeoutMs: PROFILE_START_DRAIN_TIMEOUT_MS },
+      async (_lease, runInLease) => {
+        await runInLease(async () => await params.run(signal, generation));
+        assertProfileCurrent({ ...params, generation });
+        signal.throwIfAborted();
+      },
+    );
   });
   actor.starts.set(params.key, promise);
   const settleStart = () => {
@@ -463,7 +550,8 @@ async function cleanupProfileResources(params: {
 
 /**
  * Synchronously invalidate the current generation, eagerly begin owned adapter
- * teardown, then serialize exact-handle cleanup behind older starts and leases.
+ * teardown, then serialize exact-handle cleanup behind older starts and leases,
+ * waiting only a bounded time for work that ignores its abort signal.
  */
 export function beginProfileTransition(
   params: ProfileTransitionOptions,
@@ -522,9 +610,12 @@ export function beginProfileTransition(
       : null;
   const transitionGeneration = actor.generation;
   let cleanupCompleted = false;
-  const transition = actor.tail
+  // Drain before joining the tail: a running start is on the tail itself, and
+  // only its lease can end that wait when the start ignores its abort.
+  const precedingWork = actor.tail;
+  const transition = drainProfileLeases(params.runtime, reason, params.reason)
     .then(async () => {
-      await Promise.allSettled(actor.leases);
+      await precedingWork;
       if (shouldClosePlaywright && hadPendingWork) {
         capturePlaywrightRetirement(actor, ownerProfile.cdpUrl);
       }
@@ -537,6 +628,9 @@ export function beginProfileTransition(
         managedChrome,
       });
       cleanupCompleted = true;
+      if (params.managedChrome === "release-profile-data") {
+        await assertProfileDataReleasable(params.runtime);
+      }
       await params.afterCleanup?.();
       if (actor.generation === transitionGeneration) {
         actor.blockedReason = null;

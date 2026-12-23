@@ -513,6 +513,9 @@ export function registerBrowserAgentSnapshotRoutes(
                 })
                 .catch(() => undefined)
             : undefined;
+          // Reads above and below retry or swallow failures; a cancelled snapshot must
+          // not keep reconnecting to a dead browser while a stop waits for its lease.
+          signal.throwIfAborted();
           const browserStateFields =
             observedBrowserState &&
             (observedBrowserState.dialogs.pending.length ||
@@ -533,6 +536,7 @@ export function registerBrowserAgentSnapshotRoutes(
                   timeoutMs: plan.timeoutMs,
                 }).catch(() => undefined)
               : undefined;
+            signal.throwIfAborted();
             if (playwrightIdentities?.mainFrame || !tab.wsUrl) {
               return playwrightIdentities ?? {};
             }
@@ -543,6 +547,7 @@ export function registerBrowserAgentSnapshotRoutes(
             }).catch(() => ({}));
           };
           const initialIdentities = await readDocumentIdentities();
+          signal.throwIfAborted();
           const initialDocumentIdentity = initialIdentities.mainFrame;
           const snapshotSpansFrames =
             plan.format === "ai" &&

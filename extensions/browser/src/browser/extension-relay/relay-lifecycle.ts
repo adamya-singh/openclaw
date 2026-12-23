@@ -179,10 +179,12 @@ async function ensureDesiredRelay(params: {
         actor.cleanupRelays.add(existing);
         await existing.close();
         actor.cleanupRelays.delete(existing);
+        // An abandoned close can finish late; leave a successor relay and its token alone.
         if (map.get(profile.name) === existing) {
           map.delete(profile.name);
+          applyInternalRelayToken(state, profile.name, null);
         }
-        applyInternalRelayToken(state, profile.name, null);
+        signal.throwIfAborted();
       }
       let handle: ExtensionRelayResource | undefined;
       try {
@@ -276,7 +278,10 @@ async function ensureDesiredRelay(params: {
             await handle.close();
             actor.cleanupRelays.delete(handle);
           } catch (closeError) {
-            actor.blockedReason = "extension relay cleanup failed";
+            // Once aborted, the transition that owns cleanupRelays reports this failure.
+            if (!signal.aborted) {
+              actor.blockedReason = "extension relay cleanup failed";
+            }
             throw closeError;
           }
         }

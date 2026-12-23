@@ -73,6 +73,7 @@ Important behavior details:
 - Later operations use the same readiness allowance for an owned managed browser before deciding it needs a restart. Stopping a profile aborts its pending discovery and readiness checks; canceling one caller waiting for a shared start does not stop that shared launch.
 - Navigation protection is separate. A successful `start` or `tabs` result does not mean a later `open` or `navigate` target is allowed.
 - Timed-out or cancelled page interactions and `browser navigate` requests cancel their pending navigation-policy checks. A stalled DNS check from that request should not keep the profile busy when you run `openclaw browser stop`. An observed browser dialog interrupts the foreground interaction without cancelling its still-active navigation guard.
+- `openclaw browser stop` waits only a few seconds for browser work that ignores cancellation, for example after Chrome was killed mid-action. It then stops the profile anyway, fails that work, and logs a warning with the profile name and the number of operations. The next `start` or `open` works without a Gateway restart. `reset-profile` and `delete-profile` stop the browser too, but keep the profile data and report an error until that work has really finished.
 
 Resetting or deleting a local managed profile stops a verified browser left by an
 earlier Gateway runtime before moving its data. If a live profile owner cannot be

@@ -314,4 +314,43 @@ describe("extension relay lifecycle", () => {
     expect(state.resolved.extensionRelayInternalTokens[PROFILE_NAME]).toBeUndefined();
     expect(getProfileLifecycle(runtime).leases.size).toBe(0);
   });
+
+  it("rebinds after a stop gave up on a hung relay close and ignores its late finish", async () => {
+    const oldRelay = createHandle(OLD_TOKEN);
+    const closeEntered = deferred();
+    const releaseClose = deferred();
+    vi.mocked(oldRelay.close).mockImplementationOnce(async () => {
+      closeEntered.resolve();
+      await releaseClose.promise;
+    });
+    const { profile, state } = createState(OLD_TOKEN, oldRelay);
+    const runtime = getOrCreateProfileRuntime(state, profile);
+    const stuck = ensureExtensionRelayForProfile(state, profile);
+    const stuckExpectation = expect(stuck).rejects.toThrow("stop requested");
+    await closeEntered.promise;
+
+    vi.useFakeTimers();
+    let transition;
+    try {
+      transition = beginProfileTransition({
+        state,
+        runtime,
+        reason: "stop requested",
+        closeRelay: true,
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await transition;
+    await stuckExpectation;
+
+    const replacement = await ensureExtensionRelayForProfile(state, profile);
+    releaseClose.resolve();
+    await expect.poll(() => getProfileLifecycle(runtime).abandonedLeases.size).toBe(0);
+
+    expect(startExtensionRelayServerMock).toHaveBeenCalledOnce();
+    expect(state.extensionRelays?.get(PROFILE_NAME)).toBe(replacement);
+    expect(state.resolved.extensionRelayInternalTokens[PROFILE_NAME]).toBe("replacement-internal");
+  });
 });

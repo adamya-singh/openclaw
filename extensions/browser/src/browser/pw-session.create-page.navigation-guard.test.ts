@@ -252,6 +252,25 @@ afterEach(async () => {
 });
 
 describe("pw-session createPageViaPlaywright navigation guard", () => {
+  it("fails an open whose browser dies while Playwright is creating the page", async () => {
+    const { page, disconnect } = installBrowserMocks();
+    const creating = createDeferred<void>();
+    // Real Playwright leaves newPage() pending forever when Chrome is killed here.
+    vi.mocked(page.context().newPage).mockImplementationOnce(async () => {
+      creating.resolve();
+      return await new Promise<never>(() => {});
+    });
+
+    const opening = createPageViaPlaywright({ cdpUrl, url: "about:blank" });
+    const expectation = expect(opening).rejects.toThrow(
+      "Browser disconnected while opening a new page.",
+    );
+    await creating.promise;
+    disconnect();
+
+    await expectation;
+  });
+
   it("blocks hostname navigation when strict SSRF policy is configured", async () => {
     getChromeWebSocketEndpointSpy.mockResolvedValue({
       url: "ws://127.0.0.1:18792/devtools/browser/ROOT",

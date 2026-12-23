@@ -244,6 +244,7 @@ export function createProfileSelectionOps({
     const focus = await prepareTabOperation("focus", resolvedTargetId, options);
     options?.signal?.throwIfAborted();
     await focus();
+    options?.signal?.throwIfAborted();
     runtime.lastTargetId = resolvedTargetId;
   };
 

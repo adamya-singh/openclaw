@@ -2,7 +2,7 @@ import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import type { SsrFPolicy } from "openclaw/plugin-sdk/security-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
-import type { Browser, Page, Response } from "playwright-core";
+import type { Browser, BrowserContext, Page, Response } from "playwright-core";
 import { isSelectableCdpBrowserTarget } from "./cdp-target-filter.js";
 import {
   appendCdpPath,
@@ -500,6 +500,22 @@ export async function listPagesViaPlaywright(opts: {
   }
 }
 
+/**
+ * Playwright never settles newPage() when the browser dies after creating the
+ * target but before the page is initialized, so observe the disconnect as well.
+ */
+async function openPageWhileConnected(browser: Browser, context: BrowserContext): Promise<Page> {
+  const disconnected = createDeferred<never>();
+  const onDisconnected = () =>
+    disconnected.reject(new Error("Browser disconnected while opening a new page."));
+  browser.on("disconnected", onDisconnected);
+  try {
+    return await Promise.race([context.newPage(), disconnected.promise]);
+  } finally {
+    browser.off("disconnected", onDisconnected);
+  }
+}
+
 /** Create a page and hand its exact cleanup operation to the adopting owner. */
 export async function createPageViaPlaywright(
   opts: {
@@ -571,7 +587,7 @@ export async function createPageViaPlaywright(
       await guardHeadlessContexts([context]);
       assertCurrent();
     }
-    page = await context.newPage();
+    page = await openPageWhileConnected(browser, context);
     assertCurrent();
     ensurePageState(page);
     clearBlockedPageRef(opts.cdpUrl, page);

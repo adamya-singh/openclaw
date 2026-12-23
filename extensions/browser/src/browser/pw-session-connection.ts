@@ -25,6 +25,7 @@ import {
   closeRelayOperationConnection,
 } from "./extension-relay/owner-playwright.js";
 import { getBorrowedRelayCdpAccess } from "./extension-relay/relay-access.js";
+import { assertProfileOperationNotAbandoned } from "./profile-operation-lease.js";
 import { connectOverCdpTransport } from "./pw-session-cdp-transport.js";
 import {
   blockedPageRefsByCdpUrl,
@@ -402,6 +403,7 @@ export async function connectBrowser(
   relayReference?: RelayOperationReference,
   engine?: BrowserEngineId,
 ): Promise<ConnectedBrowser> {
+  assertProfileOperationNotAbandoned();
   const normalized = normalizeCdpUrl(cdpUrl);
   const relay = getBorrowedRelayCdpAccess(normalized);
   if (relayReference) {
@@ -422,6 +424,7 @@ export async function connectBrowser(
   // Run SSRF policy check only on cache miss so transient DNS failures
   // do not break active sessions that already hold a live CDP connection.
   const configuredPin = await assertCdpEndpointAllowed(normalized, ssrfPolicy);
+  assertProfileOperationNotAbandoned();
   const connectedDuringPolicyCheck = cachedByCdpUrl.get(normalized);
   if (connectedDuringPolicyCheck) {
     return connectedDuringPolicyCheck;
